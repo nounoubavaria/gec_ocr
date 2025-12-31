@@ -1,0 +1,27 @@
+services:
+  ollama:
+    image: ollama-with-models:latest
+    container_name: ollama-service
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    restart: unless-stopped
+    # Pull the model on first run (takes ~2GB):
+    # docker exec ollama-service ollama pull qwen2.5:3b
+
+  ocr-engine:
+    build: .
+    container_name: pdf-ocr-engine
+    ports:
+      - "8000:8000"
+    environment:
+      - PYTHONUNBUFFERED=1
+      - OLLAMA_HOST=http://ollama:11434
+    shm_size: '2gb'
+    depends_on:
+      - ollama
+    restart: unless-stopped
+
+volumes:
+  ollama_data:
