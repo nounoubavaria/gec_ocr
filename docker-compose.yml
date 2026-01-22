@@ -1,14 +1,22 @@
 services:
   ollama:
-    image: ollama-with-models:latest
+    image: ollama/ollama:latest
     container_name: ollama-service
     ports:
       - "11434:11434"
     volumes:
       - ollama_data:/root/.ollama
     restart: unless-stopped
-    # Pull the model on first run (takes ~2GB):
-    # docker exec ollama-service ollama pull qwen2.5:3b
+    # Uncomment below for GPU support (requires nvidia-container-toolkit):
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]
+    # Pull the model on first run (takes ~6.7GB):
+    # docker exec ollama-service ollama pull deepseek-ocr
 
   ocr-engine:
     build: .

@@ -1,142 +1,240 @@
 """
-LLM-based structured data extraction using Ollama with Qwen2.5.
+OCR extraction using Ollama with DeepSeek-OCR vision model.
+Supports multiple extraction modes based on DeepSeek-OCR documentation.
 """
 import httpx
-import json
+import base64
 import os
 import re
-from typing import Optional
+from io import BytesIO
+from PIL import Image
+from typing import List, Optional
+
+
+# Available OCR modes based on DeepSeek-OCR documentation
+OCR_MODES = {
+    "ocr": {
+        "prompt": "Free OCR.",
+        "description": "Basic OCR - extracts text freely"
+    },
+    "text": {
+        "prompt": "Extract the text in the image.",
+        "description": "Text extraction mode"
+    },
+    "markdown": {
+        "prompt": "<|grounding|>Convert the document to markdown.",
+        "description": "Converts document to markdown format"
+    },
+    "layout": {
+        "prompt": "<|grounding|>Given the layout of the image.",
+        "description": "Analyzes document layout structure"
+    },
+    "figure": {
+        "prompt": "Parse the figure.",
+        "description": "Parses figures and charts"
+    },
+    "grounding": {
+        "prompt": "<|grounding|>OCR the text in this image.",
+        "description": "OCR with bounding box coordinates"
+    }
+}
+
+DEFAULT_MODE = "ocr"
 
 
 class LLMExtractor:
     """
-    Extract structured data from OCR text using a local LLM via Ollama.
+    Extract text from images using DeepSeek-OCR via Ollama.
     """
 
-    def __init__(self, model: str = "qwen2.5:3b"):
+    def __init__(self, model: str = "deepseek-ocr"):
         self.model = model
         self.ollama_host = os.environ.get("OLLAMA_HOST", "http://localhost:11434")
-        self.timeout = 120.0  # 2 minutes for 3B model on CPU
+        self.timeout = 180.0  # 3 minutes per page on CPU
 
-    def _build_prompt(self, ocr_text: str) -> str:
-        """Build extraction prompt for the LLM."""
-        # Truncate OCR text if too long (keep first 4000 chars to avoid timeout)
-        max_chars = 4000
-        truncated_text = ocr_text[:max_chars]
-        if len(ocr_text) > max_chars:
-            truncated_text += "\n... [texte tronqué]"
+    @staticmethod
+    def get_available_modes() -> dict:
+        """Return all available OCR modes."""
+        return {mode: info["description"] for mode, info in OCR_MODES.items()}
 
-        return f"""Extrait les données de ce document administratif algérien en JSON. N'invente AUCUNE donnée.
+    @staticmethod
+    def get_prompt_for_mode(mode: str) -> str:
+        """Get the prompt for a given mode."""
+        if mode not in OCR_MODES:
+            mode = DEFAULT_MODE
+        return OCR_MODES[mode]["prompt"]
 
-RÈGLES:
-1. expediteur: Dernière entité de l'en-tête. Si introuvable: null
-2. destinataire: Titre exact après "Monsieur". Si introuvable: null
-3. references: Array ["Envoi n° ..."] des références trouvées. Si aucune: []
-4. date: Date complète UNIQUEMENT (ex: "Alger, le 18 novembre 2025"). Si incomplète/manquante: null
-5. objet: Texte après "Objet:" ou "الموضوع:". Si introuvable: null
-6. pieces_jointes: Array ["Un (01) Procès-Verbal", ...]. Si aucune: []
-7. copies_a: Array des destinataires en copie. Si aucune: []
-8. contenu: TEXTE COMPLET du corps de la lettre (tout entre objet et signature). Combine TOUTES les pages. NE RÉSUME PAS.
+    def _image_to_base64(self, pil_image: Image.Image) -> str:
+        """Convert PIL image to base64 string."""
+        # Convert to RGB if necessary (handles RGBA, P mode, etc.)
+        if pil_image.mode not in ('RGB', 'L'):
+            pil_image = pil_image.convert('RGB')
 
-IMPORTANT:
-- date: Si tu vois "Alger, le NOV 2025" (mois abrégé) ou date incomplète → retourne null
-- contenu: COPIE le texte complet, ne résume pas. Combine les pages si plusieurs.
+        buffer = BytesIO()
+        pil_image.save(buffer, format="JPEG", quality=95)
+        return base64.b64encode(buffer.getvalue()).decode("utf-8")
 
-EXEMPLE:
-{{
-    "expediteur": "DÉPARTEMENT EMPLOI PRÉPARATION",
-    "destinataire": "le Secrétaire Général du Ministère de la Défense Nationale",
-    "references": ["Envoi n° 4356/2025/SG/MDN/D4 du 27 octobre 2025"],
-    "date": null,
-    "objet": "A/S de la migration vers le protocole internet",
-    "pieces_jointes": ["Un (01) Procès-Verbal de réunion", "Un (01) projet de lettre"],
-    "copies_a": ["Monsieur le Général d'Armée, Chef d'État-Major de l'Armée Nationale Populaire"],
-    "contenu": "Dans le cadre de la poursuite des travaux relatifs à la migration... [TEXTE COMPLET sans résumer]"
-}}
-
-Texte OCR (peut contenir plusieurs pages):
-{truncated_text}
-
-JSON:"""
-
-    def _parse_llm_response(self, response: str) -> dict:
-        """Parse the LLM response and extract JSON."""
-        # Try to find JSON in the response
-        response = response.strip()
-
-        # Try direct parsing
-        try:
-            return json.loads(response)
-        except json.JSONDecodeError:
-            pass
-
-        # Try to extract JSON from markdown code block
-        json_match = re.search(r'```(?:json)?\s*([\s\S]*?)\s*```', response)
-        if json_match:
-            try:
-                return json.loads(json_match.group(1))
-            except json.JSONDecodeError:
-                pass
-
-        # Try to find JSON object pattern
-        json_match = re.search(r'\{[\s\S]*\}', response)
-        if json_match:
-            try:
-                return json.loads(json_match.group(0))
-            except json.JSONDecodeError:
-                pass
-
-        # Return raw response if parsing fails
-        return {"raw_response": response, "parsing_error": "Could not parse JSON from LLM response"}
-
-    async def extract_structured_data(self, ocr_text: str) -> dict:
+    def _remove_repetitive_patterns(self, text: str, min_repeats: int = 5) -> str:
         """
-        Send OCR text to Ollama and extract structured data.
+        Detect and remove repetitive patterns that indicate model hallucination.
+        Common with Arabic text where phrases like "الدائرة:" get repeated many times.
+        """
+        lines = text.split('\n')
+        cleaned_lines = []
+
+        for line in lines:
+            # Check for repetitive short patterns (3-30 chars repeated)
+            is_repetitive = False
+
+            # Try different pattern lengths
+            for pattern_len in range(3, min(31, len(line) // min_repeats + 1)):
+                # Extract potential pattern from start of line
+                pattern = line[:pattern_len]
+                if not pattern.strip():
+                    continue
+
+                # Count occurrences
+                count = line.count(pattern)
+
+                # If pattern repeats too many times, it's likely hallucination
+                if count >= min_repeats and len(pattern) * count > len(line) * 0.5:
+                    is_repetitive = True
+                    break
+
+            # Also check for repeated words/phrases using regex
+            if not is_repetitive:
+                # Find any sequence that repeats 5+ times consecutively
+                repeat_match = re.search(r'(.{3,30}?)\1{4,}', line)
+                if repeat_match:
+                    is_repetitive = True
+
+            if not is_repetitive:
+                cleaned_lines.append(line)
+            # If repetitive, we skip the line entirely
+
+        return '\n'.join(cleaned_lines)
+
+    def _clean_ocr_output(self, raw_text: str, mode: str) -> str:
+        """
+        Clean DeepSeek-OCR output based on the mode used.
+        """
+        # For grounding mode, extract text from <|ref|> tags
+        if mode == "grounding":
+            ref_pattern = r'<\|ref\|>(.*?)<\|/ref\|>'
+            matches = re.findall(ref_pattern, raw_text)
+            if matches:
+                cleaned_text = '\n'.join(matches)
+            else:
+                cleaned_text = raw_text
+        else:
+            # For other modes, just clean up special tags if present
+            cleaned_text = re.sub(r'<\|[^|]+\|>', '', raw_text)
+            cleaned_text = re.sub(r'<\|/[^|]+\|>', '', cleaned_text)
+            cleaned_text = re.sub(r'\[\[[^\]]+\]\]', '', cleaned_text)
+
+        # Remove repetitive patterns (hallucination detection)
+        cleaned_text = self._remove_repetitive_patterns(cleaned_text)
+
+        # Clean up extra whitespace
+        cleaned_text = re.sub(r'\n{3,}', '\n\n', cleaned_text)
+        return cleaned_text.strip()
+
+    async def extract_text_from_image(
+        self,
+        pil_image: Image.Image,
+        mode: str = DEFAULT_MODE
+    ) -> str:
+        """
+        Send image to DeepSeek-OCR and get extracted text.
 
         Args:
-            ocr_text: Raw OCR text from all pages
+            pil_image: PIL Image object
+            mode: OCR mode (ocr, text, markdown, layout, figure, grounding)
 
         Returns:
-            Dictionary with extracted structured data
+            Extracted text from the image
         """
-        prompt = self._build_prompt(ocr_text)
+        image_base64 = self._image_to_base64(pil_image)
+        prompt = self.get_prompt_for_mode(mode)
 
         async with httpx.AsyncClient(timeout=self.timeout) as client:
             try:
                 response = await client.post(
-                    f"{self.ollama_host}/api/generate",
+                    f"{self.ollama_host}/api/chat",
                     json={
                         "model": self.model,
-                        "prompt": prompt,
+                        "messages": [
+                            {
+                                "role": "user",
+                                "content": prompt,
+                                "images": [image_base64]
+                            }
+                        ],
                         "stream": False,
                         "options": {
-                            "temperature": 0.1,  # Low temperature for consistent extraction
-                            "num_predict": 2048,  # Increased for full content
-                            "num_ctx": 4096,  # Context window size
-                            "top_p": 0.9,
-                            "top_k": 40
+                            "temperature": 0.0,
+                            "num_predict": 4096
                         }
                     }
                 )
                 response.raise_for_status()
 
                 result = response.json()
-                llm_output = result.get("response", "")
+                message = result.get("message", {})
+                raw_text = message.get("content", "").strip()
 
-                return self._parse_llm_response(llm_output)
+                return self._clean_ocr_output(raw_text, mode)
 
             except httpx.TimeoutException:
-                return {"error": "LLM request timed out (>5 minutes)"}
+                return "[Error: OCR request timed out]"
             except httpx.ConnectError:
-                return {"error": f"Cannot connect to Ollama at {self.ollama_host}. Is the service running?"}
+                return f"[Error: Cannot connect to Ollama at {self.ollama_host}]"
             except Exception as e:
-                return {"error": f"LLM extraction failed: {str(e)}"}
+                return f"[Error: OCR failed - {str(e)}]"
+
+    async def extract_all_pages(
+        self,
+        images: List[Image.Image],
+        mode: str = DEFAULT_MODE
+    ) -> dict:
+        """
+        Extract text from all PDF page images.
+
+        Args:
+            images: List of PIL Image objects (one per page)
+            mode: OCR mode to use
+
+        Returns:
+            Dictionary with pages array, total_pages, and mode used
+        """
+        # Validate mode
+        if mode not in OCR_MODES:
+            mode = DEFAULT_MODE
+
+        pages_data = []
+
+        for i, pil_image in enumerate(images):
+            print(f"Processing page {i+1}/{len(images)} with DeepSeek-OCR (mode: {mode})...")
+
+            text = await self.extract_text_from_image(pil_image, mode)
+
+            page_info = {
+                "page_number": i + 1,
+                "text": text
+            }
+            pages_data.append(page_info)
+            print(f"Page {i+1}: extracted {len(text)} characters")
+
+        return {
+            "pages": pages_data,
+            "total_pages": len(pages_data),
+            "mode": mode
+        }
 
     async def check_ollama_status(self) -> dict:
         """Check if Ollama is running and the model is available."""
         async with httpx.AsyncClient(timeout=10.0) as client:
             try:
-                # Check if Ollama is running
                 response = await client.get(f"{self.ollama_host}/api/tags")
                 response.raise_for_status()
 
@@ -150,6 +248,7 @@ JSON:"""
                     "model_available": has_model,
                     "model_name": self.model,
                     "available_models": model_names,
+                    "available_modes": self.get_available_modes(),
                     "message": "Ready" if has_model else f"Model {self.model} not found. Run: docker exec ollama-service ollama pull {self.model}"
                 }
 
